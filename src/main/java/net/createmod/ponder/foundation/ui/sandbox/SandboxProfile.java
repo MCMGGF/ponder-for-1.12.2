@@ -18,7 +18,9 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
@@ -97,21 +99,44 @@ record SandboxProfile(Path game, Path assets, List<Pack> packs, String version, 
         // display pixels can differ between the author and the player.
         update(portable, "ponder-recording-v1/" + net.minecraftforge.common.ForgeVersion.mcVersion + "/" + CleanroomVersion.getBuildVersion());
         update(portable, appearance().toString());
+        Set<String> volatileConfig = readVolatileConfig();
+        if (!volatileConfig.isEmpty()) {
+            update(portable, "volatile-config-v1");
+            volatileConfig.forEach(rule -> update(portable, rule));
+        }
         byte[] buffer = new byte[65536];
-        for (Path dir : inputs()) hashTree(local, portable, dir, buffer, true);
+        for (Path dir : inputs()) hashTree(local, portable, dir, buffer, true, volatileConfig);
         for (Pack pack : packs) {
             update(local, pack.name());
-            hashTree(local, portable, pack.source(), buffer, false);
+            hashTree(local, portable, pack.source(), buffer, false, Set.of());
         }
         String portableKey = HexFormat.of().formatHex(portable.digest());
         String legacyKey = HexFormat.of().formatHex(local.digest());
-        if (packs.isEmpty()) return new Fingerprints(legacyKey, portableKey, legacyKey);
+        if (packs.isEmpty() && volatileConfig.isEmpty()) return new Fingerprints(legacyKey, portableKey, legacyKey);
         MessageDigest stableLocal = SandboxRecordings.digest();
         update(stableLocal, "sandbox-local-v2");
         update(stableLocal, version);
         update(stableLocal, width + "x" + height);
         update(stableLocal, portableKey);
-        return new Fingerprints(HexFormat.of().formatHex(stableLocal.digest()), portableKey, legacyKey);
+        String localKey = HexFormat.of().formatHex(stableLocal.digest());
+        return new Fingerprints(localKey, portableKey, volatileConfig.isEmpty() ? legacyKey : localKey);
+    }
+
+    private Set<String> readVolatileConfig() throws IOException {
+        Path rules = game.resolve("ponder-recordings/volatile-config.txt");
+        if (Files.notExists(rules)) return Set.of();
+        if (!Files.isRegularFile(rules, LinkOption.NOFOLLOW_LINKS) || Files.size(rules) > 65536)
+            throw new IOException("Invalid volatile-config.txt");
+        Set<String> paths = new TreeSet<>();
+        int line = 0;
+        for (String raw : Files.readAllLines(rules, StandardCharsets.UTF_8)) {
+            String path = (++line == 1 && raw.startsWith("\uFEFF") ? raw.substring(1) : raw).strip();
+            if (path.isEmpty() || path.startsWith("#")) continue;
+            if (path.length() > 512 || !path.matches("(?:[\\p{L}\\p{N}_-][\\p{L}\\p{N}_.-]*/)*[\\p{L}\\p{N}_-][\\p{L}\\p{N}_.-]*\\.json"))
+                throw new IOException("Expected an exact JSON path relative to config at volatile-config.txt line " + line);
+            paths.add(path);
+        }
+        return paths;
     }
 
     private static void update(MessageDigest digest, String value) {
@@ -119,7 +144,8 @@ record SandboxProfile(Path game, Path assets, List<Pack> packs, String version, 
         digest.update((byte) 0);
     }
 
-    private static void hashTree(MessageDigest digest, MessageDigest portable, Path root, byte[] buffer, boolean gameInput) throws IOException {
+    private static void hashTree(MessageDigest digest, MessageDigest portable, Path root, byte[] buffer, boolean gameInput,
+                                 Set<String> volatileConfig) throws IOException {
         if (!Files.exists(root)) return;
         boolean configuration = gameInput && root.getFileName().toString().equals("config");
         boolean firstFile = true;
@@ -129,6 +155,8 @@ record SandboxProfile(Path game, Path assets, List<Pack> packs, String version, 
         try (var paths = Files.walk(root)) {
             for (Path file : paths.filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)).sorted().toList()) {
                 Path relative = root.relativize(file);
+                String path = relative.toString().replace(File.separatorChar, '/');
+                if (configuration && volatileConfig.contains(path)) continue;
                 String name = file.getFileName().toString().toLowerCase(java.util.Locale.ROOT);
                 if (gameInput && (skipFile(root, file) || separateSceneInput(root, relative) || loadingTimings(root, relative))
                     || configuration && name.contains("cache") && (name.endsWith(".dat") || name.endsWith(".nbt") || name.endsWith(".bin")))
@@ -138,7 +166,6 @@ record SandboxProfile(Path game, Path assets, List<Pack> packs, String version, 
                     firstFile = false;
                 }
                 update(digest, relative.toString());
-                String path = relative.toString().replace(File.separatorChar, '/');
                 if (configuration && (name.endsWith(".cfg") || name.endsWith(".ini") || name.endsWith(".properties"))) {
                     byte[] content = hashConfig(digest, file, name);
                     if (!path.equals("ponder_legacy-authoring.properties")) portableFiles.put(path, content);

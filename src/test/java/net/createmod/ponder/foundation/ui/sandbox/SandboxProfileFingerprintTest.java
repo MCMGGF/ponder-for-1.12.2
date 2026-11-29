@@ -14,6 +14,29 @@ class SandboxProfileFingerprintTest {
     @TempDir Path root;
 
     @Test
+    void configurationPolicyIgnoresOnlyExactDeclaredFilesAndIsPartOfTheKey() throws Exception {
+        Path author = root.resolve("a"), player = root.resolve("p");
+        var a = portableTestProfile(author, "author", "zh_cn", false, 1280);
+        var p = portableTestProfile(player, "player", "zh_cn", false, 1280);
+        String relativeRules = "ponder-recordings/volatile-config.txt";
+        Path rules = write(author, relativeRules, "\uFEFF# pack settings\ncache/feed.json\n".getBytes(StandardCharsets.UTF_8));
+        String key = a.fingerprints().portable();
+        assertNotEquals(key, p.fingerprints().portable());
+        write(player, relativeRules, "# copied pack policy\r\n\r\ncache/feed.json\r\ncache/feed.json".getBytes(StandardCharsets.UTF_8));
+        write(player, "config/cache/feed.json", new byte[]{1});
+        assertEquals(key, p.fingerprints().portable());
+        assertEquals(p.fingerprints().local(), p.fingerprints().legacyLocal());
+        write(player, "config/other/feed.json", new byte[]{2});
+        assertNotEquals(key, p.fingerprints().portable());
+        write(author, "config/other/feed.json", new byte[]{2});
+        assertEquals(a.fingerprints().portable(), p.fingerprints().portable());
+        for (String invalid : List.of("../mods/foo.json", "/global/settings.json", "cache/*.json", "mods/plugin.jar")) {
+            Files.writeString(rules, invalid);
+            assertThrows(java.io.IOException.class, a::fingerprints, invalid);
+        }
+    }
+
+    @Test
     void repackedResourcesRetainLocalAndPortableKeysButContentsAndDuplicateNamesRemainSignificant() throws Exception {
         Path pack = root.resolve("resourcepacks/GUI.zip");
         Files.createDirectories(pack.getParent());
