@@ -1,5 +1,7 @@
 package net.createmod.ponder.foundation.ui.sandbox;
 
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.io.InputStream;
@@ -49,7 +51,10 @@ public final class RecordedGuiPlayback implements ResettableSnapshotProvider, Sn
     // Only the render thread owns textures and per-player lookahead buffers.
     private static final Map<RecordedGuiPlayback, Long> LIVE = new LinkedHashMap<>(16, .75f, true);
     private static final long MAX_TEXTURE_BYTES = 64L * 1024 * 1024;
+    private static volatile long appearanceEpoch;
+    private long observedEpoch = appearanceEpoch;
     private final String id;
+    private final JsonObject definition;
     private final int startTick;
     private final Runnable onView;
     private final PendingPreview preview;
@@ -64,7 +69,8 @@ public final class RecordedGuiPlayback implements ResettableSnapshotProvider, Sn
     private Frame next;
     private FutureTask<BufferedImage> pending;
 
-    private RecordedGuiPlayback(String id, int startTick, Runnable onView, PendingPreview preview) {
+    private RecordedGuiPlayback(String id, int startTick, Runnable onView, PendingPreview preview, JsonObject definition) {
+        this.definition = definition;
         this.id = id;
         this.startTick = startTick;
         this.onView = onView;
@@ -80,17 +86,42 @@ public final class RecordedGuiPlayback implements ResettableSnapshotProvider, Sn
     }
 
     public static SnapshotProvider provider(String id, int startTick, Runnable onView, PendingPreview preview) {
-        return new RecordedGuiPlayback(id, startTick, onView, preview);
+        return provider(id, startTick, onView, preview, null);
+    }
+
+    static SnapshotProvider provider(String id, int startTick, Runnable onView, PendingPreview preview, JsonObject definition) {
+        return new RecordedGuiPlayback(id, startTick, onView, preview, definition);
+    }
+
+    public JsonObject recordingDefinition() {
+        return definition == null ? null : new JsonParser().parse(definition.toString()).getAsJsonObject();
     }
 
     public static void publish(String id, Path immutableGeneration) throws IOException {
-        RECORDINGS.put(id, RecordingFrames.read(immutableGeneration));
+        publish(id, RecordingFrames.read(immutableGeneration));
+    }
+
+    static void publish(String id, RecordingFrames frames) {
+        RECORDINGS.put(id, frames);
     }
 
     public static void retain(Set<String> ids) { RECORDINGS.keySet().retainAll(ids); }
 
+    static void invalidateAppearance() {
+        RECORDINGS.clear();
+        appearanceEpoch++;
+    }
+
+    private void checkAppearance() {
+        if (observedEpoch != appearanceEpoch) {
+            reset();
+            observedEpoch = appearanceEpoch;
+        }
+    }
+
     @Override
     public boolean waitingForRecording() {
+        checkAppearance();
         if (statusSnapshot == null || recording != null || RECORDINGS.containsKey(id)) return false;
         String state = SandboxRecordings.statusMessage(id);
         return "ponder.sandbox.waiting".equals(state) || "ponder.sandbox.recording".equals(state);
@@ -98,6 +129,7 @@ public final class RecordedGuiPlayback implements ResettableSnapshotProvider, Sn
 
     @Override
     public Snapshot provide(float tick) {
+        checkAppearance();
         if (!Float.isFinite(tick) || tick < startTick) return null;
         if (recording == null) recording = RECORDINGS.get(id);
         if (recording == null && onView != null) {
@@ -147,6 +179,7 @@ public final class RecordedGuiPlayback implements ResettableSnapshotProvider, Sn
 
     @Override
     public void render(int x, int y, int width, int height, float tick, float fade) {
+        checkAppearance();
         if (recording == null || !Float.isFinite(tick) || tick < startTick || width <= 0 || height <= 0) return;
         int index = recording.indexAt((int) (tick - startTick));
         if (recording.hidden(index)) return;

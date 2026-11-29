@@ -1,9 +1,14 @@
 package net.createmod.ponder.foundation.ui.sandbox;
 
+import com.google.gson.JsonObject;
 import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import javax.imageio.ImageIO;
 import net.createmod.ponder.foundation.ui.PonderGuiSnapshotRegistry.SnapshotProvider;
@@ -18,7 +23,7 @@ class RecordedGuiPlaybackTest {
 
     @Test
     void activeRecordingWaitsForPublicationAndSeekingToHiddenFramesDoesNotBlockPlayback() throws Exception {
-        var raw = new com.google.gson.JsonObject();
+        var raw = new JsonObject();
         raw.addProperty("test", "cold-cache");
         String id = SandboxRecordings.id(raw);
         SnapshotProvider player = SandboxRecordings.onView(raw, 20);
@@ -50,10 +55,10 @@ class RecordedGuiPlaybackTest {
 
     @Test
     void pendingPreviewReleasesItsScreenOnPublicationAndRetainsRecordingIdentity() throws Exception {
-        var raw = new com.google.gson.JsonObject();
+        var raw = new JsonObject();
         raw.addProperty("test", "native-preview");
         String id = SandboxRecordings.id(raw);
-        raw.add("preview", new com.google.gson.JsonObject());
+        raw.add("preview", new JsonObject());
         assertEquals(id, SandboxRecordings.id(raw));
         assertTrue(raw.has("preview"));
 
@@ -83,7 +88,7 @@ class RecordedGuiPlaybackTest {
 
     @Test
     void publishedRecordingKeepsColdPreviewUntilFirstVisibleFrameOnly() throws Exception {
-        var raw = new com.google.gson.JsonObject();
+        var raw = new JsonObject();
         raw.addProperty("test", "leading-hidden-frames");
         String id = SandboxRecordings.id(raw);
         var preview = new RecordedGuiPlayback.PendingPreview() {
@@ -163,6 +168,55 @@ class RecordedGuiPlaybackTest {
         assertEquals(44, player.provide(5).displayWidth);
         player.reset();
         assertNull(player.provide(0));
+    }
+
+    @Test
+    void appearanceChangeReleasesPausedGenerationAndResolvesTheNewAppearanceAtTheSameTick() throws Exception {
+        var raw = new JsonObject();
+        raw.addProperty("test", "paused-appearance");
+        String id = SandboxRecordings.id(raw);
+        var player = (RecordedGuiPlayback) SandboxRecordings.onView(raw, 0);
+        player.recordingDefinition().remove("test");
+        assertEquals(id, SandboxRecordings.id(player.recordingDefinition()));
+        RecordedGuiPlayback.publish(id, generation("old-appearance", 11, 22));
+        assertEquals(22, player.provide(5).displayWidth);
+        SandboxRecordings.requestRefresh();
+        assertNotNull(player.provide(5));
+        assertTrue(player.waitingForRecording());
+        RecordedGuiPlayback.publish(id, generation("new-appearance", 33, 44));
+        assertFalse(player.waitingForRecording());
+        assertEquals(44, player.provide(5).displayWidth);
+    }
+
+    @Test
+    void cacheAndMatchingPackagesArePublishedBeforeAnyMissingWorkerIsQueued() throws Exception {
+        String local = "1".repeat(64), bundled = "2".repeat(64), missing = "3".repeat(64);
+        String environment = "e".repeat(64);
+        Path cache = root.resolve("ponder-gui-cache");
+        Path localParent = Files.createDirectories(cache.resolve("recordings").resolve(local));
+        Files.move(generation("cache", 14, 18), localParent.resolve(environment));
+        var profile = new SandboxProfile(root, root, List.of(), "1.12.2", "en_us", 2, false, 1280, 720, "");
+        Path packages = Files.createDirectories(root.resolve("ponder-recordings"));
+        var sources = Map.of(bundled, generation("included", 27, 31));
+        Files.writeString(packages.resolve("00-corrupt.zip"), "invalid");
+        RecordingBundle.write(packages.resolve("01-other.zip"), "test:scene", "a".repeat(64), profile.appearance(), sources);
+        RecordingBundle.write(packages.resolve("02-valid.zip"), "test:scene", environment, profile.appearance(), sources);
+        Files.copy(packages.resolve("02-valid.zip"), packages.resolve("01-damaged.zip"));
+        var indices = SandboxRecordings.discoverPackages(profile, environment);
+        assertEquals(2, indices.get(bundled).size());
+        Files.writeString(packages.resolve("01-damaged.zip"), "truncated after indexing");
+
+        var scheduler = new SandboxRecordings();
+        var demos = new LinkedHashMap<String, JsonObject>();
+        for (String id : List.of(missing, bundled, local)) demos.put(id, new JsonObject());
+        var requested = new ArrayList<String>();
+        scheduler.resolveBeforeRecording(0, cache, environment, demos, indices, (id, definition) -> {
+            assertEquals(14, RecordedGuiPlayback.provider(local, 0).provide(0).displayWidth);
+            assertEquals(27, RecordedGuiPlayback.provider(bundled, 0).provide(0).displayWidth);
+            requested.add(id);
+        });
+        assertEquals(List.of(missing), requested);
+        assertTrue(Files.isRegularFile(cache.resolve("recordings").resolve(bundled).resolve(environment).resolve("frames.json")));
     }
 
     private Path generation(String name, int firstWidth, int secondWidth) throws IOException {

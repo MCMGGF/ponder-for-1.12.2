@@ -74,12 +74,19 @@ public final class ExternalPonderScenes {
     }
 
     // Keep the references from the last committed scene index. Resolve resource IDs again on F3+T.
-    private static volatile List<SceneOperation> guiDemoOperations = List.of();
+    private static volatile Map<ResourceLocation, List<SceneOperation>> guiDemoOperations = Map.of();
 
-    static void rememberGuiDemos(ExternalDefinitionSet definitions) {
-        List<SceneOperation> demos = new ArrayList<>();
-        for (SceneDefinition scene : definitions.scenes) collectGuiDemos(scene.operations, demos);
-        guiDemoOperations = List.copyOf(demos);
+    static void rememberGuiDemos(ExternalDefinitionSet definitions, String registrationNamespace) {
+        Map<ResourceLocation, List<SceneOperation>> demos = new LinkedHashMap<>();
+        for (SceneDefinition scene : definitions.scenes) {
+            List<SceneOperation> operations = new ArrayList<>();
+            collectGuiDemos(scene.operations, operations);
+            if (!operations.isEmpty()) {
+                ResourceLocation id = new ResourceLocation(registrationNamespace, scene.sceneId);
+                demos.computeIfAbsent(id, ignored -> new ArrayList<>()).addAll(operations);
+            }
+        }
+        guiDemoOperations = Collections.unmodifiableMap(demos);
     }
 
     private static void collectGuiDemos(List<SceneOperation> operations, List<SceneOperation> demos) {
@@ -90,7 +97,23 @@ public final class ExternalPonderScenes {
     }
 
     public static void visitGuiDemos(IResourceManager resources, Consumer<GuiDemoTimeline> consumer) {
-        for (SceneOperation op : guiDemoOperations) {
+        for (List<SceneOperation> operations : guiDemoOperations.values()) {
+            visitGuiDemos(resources, operations, consumer);
+        }
+    }
+
+    public static Set<ResourceLocation> guiDemoSceneIds() {
+        return guiDemoOperations.keySet();
+    }
+
+    public static void visitSceneGuiDemos(ResourceLocation scene, IResourceManager resources,
+                                          Consumer<GuiDemoTimeline> consumer) throws IOException {
+        for (SceneOperation op : guiDemoOperations.getOrDefault(scene, List.of()))
+            consumer.accept(op.guiDemoResource == null ? op.guiDemo : readGuiDemo(resources, op.guiDemoResource));
+    }
+
+    private static void visitGuiDemos(IResourceManager resources, List<SceneOperation> operations, Consumer<GuiDemoTimeline> consumer) {
+        for (SceneOperation op : operations) {
             try {
                 consumer.accept(op.guiDemoResource == null ? op.guiDemo : readGuiDemo(resources, op.guiDemoResource));
             } catch (IOException | RuntimeException invalid) {

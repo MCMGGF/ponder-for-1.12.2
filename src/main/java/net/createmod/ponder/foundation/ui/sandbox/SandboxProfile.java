@@ -1,5 +1,8 @@
 package net.createmod.ponder.foundation.ui.sandbox;
 
+import com.cleanroommc.common.CleanroomVersion;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -15,6 +18,7 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
@@ -27,6 +31,7 @@ import net.minecraftforge.fml.relauncher.ReflectionHelper;
 record SandboxProfile(Path game, Path assets, List<Pack> packs, String version, String language,
                       int guiScale, boolean unicode, int width, int height, String classpath) {
     record Pack(Path source, String name) {}
+    record Fingerprints(String local, String portable) {}
     private static final List<String> INPUTS = List.of("mods", "config", "scripts", "resources", "patchouli_books",
         "fancymenu_data", "fancymenu_setups");
 
@@ -68,15 +73,35 @@ record SandboxProfile(Path game, Path assets, List<Pack> packs, String version, 
     }
 
     String fingerprint() throws IOException {
-        MessageDigest digest = SandboxRecordings.digest();
-        update(digest, "sandbox-v1/" + version + "/" + language + "/" + guiScale + "/" + unicode + "/" + width + "/" + height);
+        return fingerprints().local();
+    }
+
+    JsonObject appearance() {
+        JsonObject settings = new JsonObject();
+        settings.addProperty("language", language);
+        settings.addProperty("guiScale", guiScale);
+        settings.addProperty("forceUnicodeFont", unicode);
+        JsonArray order = new JsonArray();
+        for (Pack pack : packs) order.add(pack.name());
+        settings.add("resourcePacks", order);
+        return settings;
+    }
+
+    Fingerprints fingerprints() throws IOException {
+        MessageDigest local = SandboxRecordings.digest();
+        MessageDigest portable = SandboxRecordings.digest();
+        update(local, "sandbox-v1/" + version + "/" + language + "/" + guiScale + "/" + unicode + "/" + width + "/" + height);
+        // Distributed frames are fitted to the viewer panel. Launcher profile names and
+        // display pixels can differ between the author and the player.
+        update(portable, "ponder-recording-v1/" + net.minecraftforge.common.ForgeVersion.mcVersion + "/" + CleanroomVersion.getBuildVersion());
+        update(portable, appearance().toString());
         byte[] buffer = new byte[65536];
-        for (Path dir : inputs()) hashTree(digest, dir, buffer, true);
+        for (Path dir : inputs()) hashTree(local, portable, dir, buffer, true);
         for (Pack pack : packs) {
-            update(digest, pack.name());
-            hashTree(digest, pack.source(), buffer, false);
+            update(local, pack.name());
+            hashTree(local, portable, pack.source(), buffer, false);
         }
-        return HexFormat.of().formatHex(digest.digest());
+        return new Fingerprints(HexFormat.of().formatHex(local.digest()), HexFormat.of().formatHex(portable.digest()));
     }
 
     private static void update(MessageDigest digest, String value) {
@@ -84,10 +109,13 @@ record SandboxProfile(Path game, Path assets, List<Pack> packs, String version, 
         digest.update((byte) 0);
     }
 
-    private static void hashTree(MessageDigest digest, Path root, byte[] buffer, boolean gameInput) throws IOException {
+    private static void hashTree(MessageDigest digest, MessageDigest portable, Path root, byte[] buffer, boolean gameInput) throws IOException {
         if (!Files.exists(root)) return;
         boolean configuration = gameInput && root.getFileName().toString().equals("config");
         boolean firstFile = true;
+        // Retain the original local key's native path order. Sort portable names by the
+        // same case-sensitive spelling on Windows and Unix, reading each file only once.
+        var portableFiles = new TreeMap<String, byte[]>();
         try (var paths = Files.walk(root)) {
             for (Path file : paths.filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)).sorted().toList()) {
                 Path relative = root.relativize(file);
@@ -100,22 +128,36 @@ record SandboxProfile(Path game, Path assets, List<Pack> packs, String version, 
                     firstFile = false;
                 }
                 update(digest, relative.toString());
+                String path = relative.toString().replace(File.separatorChar, '/');
                 if (configuration && (name.endsWith(".cfg") || name.endsWith(".ini") || name.endsWith(".properties"))) {
-                    hashConfig(digest, file, name);
+                    byte[] content = hashConfig(digest, file, name);
+                    if (!path.equals("ponder_legacy-authoring.properties")) portableFiles.put(path, content);
                     continue;
                 }
                 update(digest, Long.toString(Files.size(file)));
+                MessageDigest content = SandboxRecordings.digest();
                 try (InputStream in = Files.newInputStream(file)) {
                     int count;
-                    while ((count = in.read(buffer)) != -1) digest.update(buffer, 0, count);
+                    while ((count = in.read(buffer)) != -1) {
+                        digest.update(buffer, 0, count);
+                        content.update(buffer, 0, count);
+                    }
                 }
+                portableFiles.put(path, content.digest());
             }
+        }
+        if (!portableFiles.isEmpty()) {
+            update(portable, root.getFileName().toString());
+            portableFiles.forEach((name, content) -> {
+                update(portable, name);
+                portable.update(content);
+            });
         }
     }
 
     private static final Pattern FORGE_LIST = Pattern.compile("[A-Za-z]:.+\\s*<");
 
-    private static void hashConfig(MessageDigest digest, Path file, String name) throws IOException {
+    private static byte[] hashConfig(MessageDigest digest, Path file, String name) throws IOException {
         MessageDigest content = SandboxRecordings.digest();
         long length = 0;
         boolean continuation = false;
@@ -143,7 +185,9 @@ record SandboxProfile(Path game, Path assets, List<Pack> packs, String version, 
             }
         }
         update(digest, Long.toString(length));
-        digest.update(content.digest());
+        byte[] bytes = content.digest();
+        digest.update(bytes);
+        return bytes;
     }
 
     // Each resolved scene has its own digest. Editing one JSON file must leave unrelated recordings usable.

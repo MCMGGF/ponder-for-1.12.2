@@ -12,6 +12,37 @@ class SandboxProfileFingerprintTest {
     @TempDir Path root;
 
     @Test
+    void portableRecordingsFollowContentAndAppearanceAcrossInstallations() throws Exception {
+        Path author = root.resolve("author"), player = root.resolve("player");
+        for (Path instance : List.of(author, player)) {
+            write(instance, "mods/example.jar", new byte[]{1});
+            write(instance, "scripts/recipes.zs", new byte[]{2});
+            write(instance, "resourcepacks/GUI.zip", new byte[]{3});
+        }
+        SandboxProfile a = portableTestProfile(author, "Starlight", "zh_cn", false, 1920);
+        SandboxProfile b = portableTestProfile(player, "Renamed instance", "zh_cn", false, 1280);
+        String key = a.fingerprints().portable();
+        assertEquals(key, b.fingerprints().portable());
+        assertNotEquals(a.fingerprint(), b.fingerprint());
+        write(author, "config/ponder_legacy-authoring.properties", "enabled=true".getBytes(StandardCharsets.UTF_8));
+        assertEquals(key, a.fingerprints().portable());
+        assertNotEquals(key, portableTestProfile(player, "Starlight", "en_us", false, 1280).fingerprints().portable());
+        assertNotEquals(key, portableTestProfile(player, "Starlight", "zh_cn", true, 1280).fingerprints().portable());
+        for (String changed : List.of("scripts/recipes.zs", "mods/example.jar", "resourcepacks/GUI.zip")) {
+            Path file = player.resolve(changed);
+            byte[] original = Files.readAllBytes(file);
+            Files.write(file, new byte[]{42});
+            assertNotEquals(key, b.fingerprints().portable(), changed);
+            Files.write(file, original);
+        }
+    }
+
+    private SandboxProfile portableTestProfile(Path game, String name, String language, boolean unicode, int width) {
+        return new SandboxProfile(game, root, List.of(new SandboxProfile.Pack(game.resolve("resourcepacks/GUI.zip"), "GUI.zip")),
+            name, language, 2, unicode, width, 720, "");
+    }
+
+    @Test
     void excludesHostWorldHistoryFromFingerprintAndWorkerCopyWhileKeepingGlobalSettings() throws Exception {
         Path game = Files.createDirectory(root.resolve("game"));
         SandboxProfile profile = new SandboxProfile(game, root, List.of(), "1.12.2", "en_us", 1, false, 800, 600, "");

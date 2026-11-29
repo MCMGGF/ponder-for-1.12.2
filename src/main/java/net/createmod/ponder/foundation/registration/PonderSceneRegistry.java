@@ -218,6 +218,7 @@ public class PonderSceneRegistry implements SceneRegistryAccess {
             scene.setSchematic(PonderSchematic.load(entry.getSchematicLocation()));
         }
         scene.program(new PonderSceneBuilder(scene), scene.getSceneBuildingUtil());
+        RecordingSceneIndex.remember(scene);
         return scene;
     }
 }
