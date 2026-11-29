@@ -189,7 +189,7 @@ final class RecordingBundle {
         }
     }
 
-    private static Set<String> referencedFiles(Path directory) throws IOException {
+    static Set<String> referencedFiles(Path directory) throws IOException {
         Path root = directory.toRealPath();
         Path manifest = root.resolve("frames.json").toRealPath();
         if (!manifest.startsWith(root)) throw new IOException("Invalid GUI frame manifest path");

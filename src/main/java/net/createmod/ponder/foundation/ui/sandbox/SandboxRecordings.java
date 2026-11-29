@@ -14,6 +14,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.LinkedHashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -25,7 +26,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
-import java.util.stream.Collectors;
+
 import net.createmod.ponder.Ponder;
 import net.createmod.ponder.foundation.PonderIndex;
 import net.createmod.ponder.foundation.external.ExternalPonderScenes;
@@ -62,6 +63,7 @@ public final class SandboxRecordings {
     private long indexedEpoch = -1;
     private SandboxProfile.Fingerprints fingerprints;
     private Map<String, List<RecordingBundle.Index>> packages = Map.of();
+    private final Set<String> failedPreloads = new LinkedHashSet<>();
     private volatile long appearanceEpoch;
     private int width, height;
     // Render and client tick share the client thread. The worker publishes status off-thread.
@@ -169,7 +171,7 @@ public final class SandboxRecordings {
         status.keySet().retainAll(demos.keySet());
         demos.keySet().forEach(id -> status.putIfAbsent(id, "ponder.sandbox.waiting"));
         try {
-            SandboxProfile profile = demos.isEmpty() ? null : SandboxProfile.capture(mc);
+            SandboxProfile profile = SandboxProfile.capture(mc);
             resolver.execute(() -> refresh(current, epoch, demos, profile));
         } catch (RuntimeException | LinkageError failure) {
             demos.keySet().forEach(id -> status.put(id, "ponder.sandbox.failed"));
@@ -179,23 +181,28 @@ public final class SandboxRecordings {
 
     private void refresh(long version, long epoch, Map<String, JsonObject> demos, SandboxProfile profile) {
         if (revision != version) return;
-        RecordedGuiPlayback.retain(demos.keySet());
-        published.keySet().retainAll(demos.keySet());
-        if (profile == null) return;
         try {
             Path cache = profile.game().resolve("ponder-gui-cache");
             if (indexedEpoch != epoch) {
+                List<Path> archives = installedPackages(profile);
+                if (demos.isEmpty() && archives.isEmpty()) return;
                 fingerprints = profile.fingerprints();
-                packages = discoverPackages(profile, fingerprints.portable());
+                packages = discoverPackages(profile, fingerprints.portable(), archives);
+                failedPreloads.clear();
                 indexedEpoch = epoch;
             }
             String environment = fingerprints.local();
             if (cacheLease == null) {
-                Set<Path> protectedGenerations = demos.keySet().stream()
-                    .map(id -> generation(cache, id, environment)).collect(Collectors.toSet());
+                Set<Path> protectedGenerations = new LinkedHashSet<>();
+                var requested = new LinkedHashSet<>(demos.keySet());
+                requested.addAll(packages.keySet());
+                for (String id : requested) {
+                    protectedGenerations.add(generation(cache, id, environment));
+                    protectedGenerations.add(generation(cache, id, fingerprints.legacyLocal()));
+                }
                 cacheLease = SandboxCacheMaintenance.open(cache, protectedGenerations);
             }
-            resolveBeforeRecording(version, cache, environment, demos, packages, (id, demo) ->
+            resolveBeforeRecording(version, cache, fingerprints, demos, packages, (id, demo) ->
                 worker.execute(() -> recordMissing(profile, cache, generation(cache, id, environment), id, demo, version)));
         } catch (IOException | RuntimeException failure) {
             if (revision == version) demos.keySet().forEach(id -> status.put(id, "ponder.sandbox.failed"));
@@ -203,19 +210,28 @@ public final class SandboxRecordings {
         }
     }
 
-    void resolveBeforeRecording(long version, Path cache, String environment, Map<String, JsonObject> demos,
+    void resolveBeforeRecording(long version, Path cache, SandboxProfile.Fingerprints keys, Map<String, JsonObject> demos,
             Map<String, List<RecordingBundle.Index>> packages, BiConsumer<String, JsonObject> enqueue) {
+        // Current views and JSON definitions get first access. Only these have a real worker script.
+        var ids = new LinkedHashSet<>(demos.keySet());
+        ids.addAll(packages.keySet());
+        RecordedGuiPlayback.retain(ids);
+        published.keySet().retainAll(ids);
         Map<String, JsonObject> misses = new LinkedHashMap<>();
-        for (var entry : demos.entrySet()) {
+        for (String id : ids) {
             if (revision != version) return;
-            String id = entry.getKey();
-            Path target = generation(cache, id, environment);
+            Path target = generation(cache, id, keys.local());
             if (target.equals(published.get(id))) {
                 status.remove(id);
                 continue;
             }
-            if (!resolve(cache, target, id, version, packages.getOrDefault(id, List.of())))
-                misses.put(id, entry.getValue());
+            JsonObject definition = demos.get(id);
+            if (definition == null && failedPreloads.contains(id)) continue;
+            if (!resolve(cache, target, generation(cache, id, keys.legacyLocal()), id, version,
+                    packages.getOrDefault(id, List.of())) && revision == version) {
+                if (definition != null) misses.put(id, definition);
+                else failedPreloads.add(id);
+            }
         }
         if (revision == version) misses.forEach(enqueue);
     }
@@ -224,28 +240,38 @@ public final class SandboxRecordings {
         return cache.resolve("recordings").resolve(id).resolve(environment);
     }
 
-    static Map<String, List<RecordingBundle.Index>> discoverPackages(SandboxProfile profile, String environment) {
-        Map<String, List<RecordingBundle.Index>> found = new LinkedHashMap<>();
+    private static List<Path> installedPackages(SandboxProfile profile) {
         Path directory = profile.game().resolve("ponder-recordings");
-        if (!Files.isDirectory(directory)) return found;
+        if (!Files.isDirectory(directory)) return List.of();
         try (var files = Files.list(directory)) {
-            for (Path zip : files.filter(p -> p.getFileName().toString().toLowerCase(java.util.Locale.ROOT).endsWith(".zip"))
-                    .filter(p -> Files.isRegularFile(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)).sorted().toList()) {
-                try {
-                    var index = RecordingBundle.readIndex(zip);
-                    if (!environment.equals(index.environment()) || !profile.appearance().equals(index.appearance())) continue;
-                    for (String id : index.demoIds()) found.computeIfAbsent(id, ignored -> new ArrayList<>()).add(index);
-                } catch (IOException | RuntimeException invalid) {
-                    Ponder.LOGGER.warn("Skipping Ponder GUI recording package {}", zip, invalid);
-                }
-            }
+            return files.filter(p -> p.getFileName().toString().toLowerCase(java.util.Locale.ROOT).endsWith(".zip"))
+                    .filter(p -> Files.isRegularFile(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)).sorted().toList();
         } catch (IOException | RuntimeException unavailable) {
             Ponder.LOGGER.warn("Could not scan Ponder GUI recording packages {}", directory, unavailable);
+            return List.of();
+        }
+    }
+
+    static Map<String, List<RecordingBundle.Index>> discoverPackages(SandboxProfile profile, String environment) {
+        return discoverPackages(profile, environment, installedPackages(profile));
+    }
+
+    private static Map<String, List<RecordingBundle.Index>> discoverPackages(SandboxProfile profile, String environment,
+            List<Path> archives) {
+        Map<String, List<RecordingBundle.Index>> found = new LinkedHashMap<>();
+        for (Path zip : archives) {
+            try {
+                var index = RecordingBundle.readIndex(zip);
+                if (!environment.equals(index.environment()) || !profile.appearance().equals(index.appearance())) continue;
+                for (String id : index.demoIds()) found.computeIfAbsent(id, ignored -> new ArrayList<>()).add(index);
+            } catch (IOException | RuntimeException invalid) {
+                Ponder.LOGGER.warn("Skipping Ponder GUI recording package {}", zip, invalid);
+            }
         }
         return found;
     }
 
-    private boolean resolve(Path cache, Path target, String id, long version, List<RecordingBundle.Index> candidates) {
+    private boolean resolve(Path cache, Path target, Path legacy, String id, long version, List<RecordingBundle.Index> candidates) {
         if (Files.exists(target)) {
             try {
                 publish(id, target, version);
@@ -258,6 +284,15 @@ public final class SandboxRecordings {
                 } catch (IOException unavailable) {
                     Ponder.LOGGER.warn("Could not quarantine damaged GUI recording {}", target, unavailable);
                 }
+            }
+        }
+        if (!target.equals(legacy) && Files.isRegularFile(legacy.resolve("frames.json"))) {
+            try {
+                migrateLegacy(cache, legacy, target);
+                publish(id, target, version);
+                return true;
+            } catch (IOException invalid) {
+                Ponder.LOGGER.warn("Could not migrate legacy GUI recording {}", legacy, invalid);
             }
         }
         for (var bundle : candidates) {
@@ -281,6 +316,27 @@ public final class SandboxRecordings {
             }
         }
         return false;
+    }
+
+    private static void migrateLegacy(Path cache, Path legacy, Path target) throws IOException {
+        Path jobs = Files.createDirectories(cache.resolve("jobs"));
+        Path staging = Files.createTempDirectory(jobs, "record-");
+        try {
+            Path ready = Files.createDirectory(staging.resolve("ready"));
+            Path root = legacy.toRealPath();
+            for (String name : RecordingBundle.referencedFiles(root)) {
+                Path source = root.resolve(name).toRealPath();
+                if (!source.startsWith(root)) throw new IOException("Unexpected legacy GUI frame path");
+                Path copy = ready.resolve(name);
+                Files.createDirectories(copy.getParent());
+                Files.copy(source, copy);
+            }
+            RecordingFrames.read(ready);
+            Files.createDirectories(target.getParent());
+            installGeneration(ready, target);
+        } finally {
+            SandboxProfile.removeJob(jobs, staging);
+        }
     }
 
     private void publish(String id, Path target, long version) throws IOException {
@@ -336,6 +392,11 @@ public final class SandboxRecordings {
                 Map<String, Path> recordings = new LinkedHashMap<>();
                 for (String id : ids) {
                     Path target = generation(cache, id, keys.local());
+                    if (!Files.isRegularFile(target.resolve("frames.json"))) {
+                        Path legacy = generation(cache, id, keys.legacyLocal());
+                        if (!target.equals(legacy) && Files.isRegularFile(legacy.resolve("frames.json")))
+                            migrateLegacy(cache, legacy, target);
+                    }
                     if (!Files.isRegularFile(target.resolve("frames.json")))
                         throw new IOException("Recording is not ready for this appearance: " + id);
                     recordings.put(id, target);

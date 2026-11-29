@@ -210,13 +210,55 @@ class RecordedGuiPlaybackTest {
         var demos = new LinkedHashMap<String, JsonObject>();
         for (String id : List.of(missing, bundled, local)) demos.put(id, new JsonObject());
         var requested = new ArrayList<String>();
-        scheduler.resolveBeforeRecording(0, cache, environment, demos, indices, (id, definition) -> {
+        scheduler.resolveBeforeRecording(0, cache, new SandboxProfile.Fingerprints(environment, environment, environment), demos, indices, (id, definition) -> {
             assertEquals(14, RecordedGuiPlayback.provider(local, 0).provide(0).displayWidth);
             assertEquals(27, RecordedGuiPlayback.provider(bundled, 0).provide(0).displayWidth);
             requested.add(id);
         });
         assertEquals(List.of(missing), requested);
         assertTrue(Files.isRegularFile(cache.resolve("recordings").resolve(bundled).resolve(environment).resolve("frames.json")));
+    }
+
+    @Test
+    void javaOnlyPackagesPreloadWithoutScriptsAndDamagedPackagesFallBackWhenActuallyViewed() throws Exception {
+        String valid = "4".repeat(64), damaged = "5".repeat(64), environment = "6".repeat(64);
+        var keys = new SandboxProfile.Fingerprints(environment, environment, environment);
+        var scheduler = new SandboxRecordings();
+        Path cache = root.resolve("cache");
+        Path goodZip = root.resolve("good.zip"), badZip = root.resolve("bad.zip");
+        RecordingBundle.write(goodZip, "test:java", environment, new JsonObject(), Map.of(valid, generation("good", 31, 32)));
+        RecordingBundle.write(badZip, "test:bad", environment, new JsonObject(), Map.of(damaged, generation("bad", 41, 42)));
+        var installed = Map.of(valid, List.of(RecordingBundle.readIndex(goodZip)), damaged, List.of(RecordingBundle.readIndex(badZip)));
+        Files.writeString(badZip, "truncated after index scan");
+        var requested = new ArrayList<String>();
+        scheduler.resolveBeforeRecording(0, cache, keys, Map.of(), installed, (id, json) -> requested.add(id));
+        assertTrue(requested.isEmpty());
+        assertEquals(31, RecordedGuiPlayback.provider(valid, 0).provide(0).displayWidth);
+        assertNull(RecordedGuiPlayback.provider(damaged, 0).provide(0));
+
+        // An unrelated view refresh must preserve the already-published index without needing its archive again.
+        Files.delete(goodZip);
+        scheduler.resolveBeforeRecording(0, cache, keys, Map.of(damaged, new JsonObject()), installed,
+            (id, json) -> requested.add(id));
+        assertEquals(List.of(damaged), requested);
+        assertEquals(32, RecordedGuiPlayback.provider(valid, 0).provide(5).displayWidth);
+    }
+
+    @Test
+    void previousLocalFingerprintMigratesVerifiedFramesWithoutInvalidatingReaders() throws Exception {
+        String id = "7".repeat(64), oldKey = "8".repeat(64), newKey = "9".repeat(64);
+        var keys = new SandboxProfile.Fingerprints(newKey, newKey, oldKey);
+        Path cache = root.resolve("cache");
+        Path generations = Files.createDirectories(cache.resolve("recordings").resolve(id));
+        Path legacy = Files.move(generation("legacy", 51, 52), generations.resolve(oldKey));
+        Files.writeString(legacy.resolve("irrelevant"), "excluded");
+        var scheduler = new SandboxRecordings();
+        scheduler.resolveBeforeRecording(0, cache, keys, Map.of(id, new JsonObject()), Map.of(),
+            (ignored, definition) -> fail("Legacy cache should avoid recording"));
+        assertEquals(52, RecordedGuiPlayback.provider(id, 0).provide(5).displayWidth);
+        assertTrue(Files.isRegularFile(legacy.resolve("frames/a.png")));
+        assertTrue(Files.isRegularFile(generations.resolve(newKey).resolve("frames/a.png")));
+        assertFalse(Files.exists(generations.resolve(newKey).resolve("irrelevant")));
     }
 
     private Path generation(String name, int firstWidth, int secondWidth) throws IOException {

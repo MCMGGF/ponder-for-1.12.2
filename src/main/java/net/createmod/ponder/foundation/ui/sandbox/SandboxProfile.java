@@ -22,6 +22,8 @@ import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
+import java.util.zip.CRC32;
+import java.util.zip.ZipFile;
 import net.createmod.ponder.foundation.ui.sandbox.worker.SandboxWindowAgent;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.resources.AbstractResourcePack;
@@ -31,7 +33,7 @@ import net.minecraftforge.fml.relauncher.ReflectionHelper;
 record SandboxProfile(Path game, Path assets, List<Pack> packs, String version, String language,
                       int guiScale, boolean unicode, int width, int height, String classpath) {
     record Pack(Path source, String name) {}
-    record Fingerprints(String local, String portable) {}
+    record Fingerprints(String local, String portable, String legacyLocal) {}
     private static final List<String> INPUTS = List.of("mods", "config", "scripts", "resources", "patchouli_books",
         "fancymenu_data", "fancymenu_setups");
 
@@ -101,7 +103,15 @@ record SandboxProfile(Path game, Path assets, List<Pack> packs, String version, 
             update(local, pack.name());
             hashTree(local, portable, pack.source(), buffer, false);
         }
-        return new Fingerprints(HexFormat.of().formatHex(local.digest()), HexFormat.of().formatHex(portable.digest()));
+        String portableKey = HexFormat.of().formatHex(portable.digest());
+        String legacyKey = HexFormat.of().formatHex(local.digest());
+        if (packs.isEmpty()) return new Fingerprints(legacyKey, portableKey, legacyKey);
+        MessageDigest stableLocal = SandboxRecordings.digest();
+        update(stableLocal, "sandbox-local-v2");
+        update(stableLocal, version);
+        update(stableLocal, width + "x" + height);
+        update(stableLocal, portableKey);
+        return new Fingerprints(HexFormat.of().formatHex(stableLocal.digest()), portableKey, legacyKey);
     }
 
     private static void update(MessageDigest digest, String value) {
@@ -143,15 +153,58 @@ record SandboxProfile(Path game, Path assets, List<Pack> packs, String version, 
                         content.update(buffer, 0, count);
                     }
                 }
-                portableFiles.put(path, content.digest());
+                byte[] raw = content.digest();
+                portableFiles.put(path, !gameInput && file.equals(root) ? portablePackContent(file, raw, buffer) : raw);
             }
         }
         if (!portableFiles.isEmpty()) {
-            update(portable, root.getFileName().toString());
+            update(portable, !gameInput && Files.isRegularFile(root) ? "selected-archive" : root.getFileName().toString());
             portableFiles.forEach((name, content) -> {
                 update(portable, name);
                 portable.update(content);
             });
+        }
+    }
+
+    // Pack converters can regenerate the same resources with new timestamps and compression on every launch.
+    private static byte[] portablePackContent(Path file, byte[] raw, byte[] buffer) {
+        try (ZipFile zip = new ZipFile(file.toFile())) {
+            if (zip.size() > 100_000) return raw;
+            var contents = new TreeMap<String, byte[]>();
+            long remaining = 2L * 1024 * 1024 * 1024;
+            var entries = zip.entries();
+            while (entries.hasMoreElements()) {
+                var entry = entries.nextElement();
+                if (entry.isDirectory()) continue;
+                String name = entry.getName();
+                long size = entry.getSize();
+                // The runtime can resolve duplicate names according to archive order.
+                if (size < 0 || size > remaining || contents.containsKey(name)) return raw;
+                MessageDigest hash = SandboxRecordings.digest();
+                CRC32 crc = new CRC32();
+                long read = 0;
+                try (InputStream input = zip.getInputStream(entry)) {
+                    int count;
+                    while ((count = input.read(buffer)) != -1) {
+                        read += count;
+                        if (read > size) return raw;
+                        hash.update(buffer, 0, count);
+                        crc.update(buffer, 0, count);
+                    }
+                }
+                if (read != size || crc.getValue() != entry.getCrc()) return raw;
+                remaining -= size;
+                contents.put(name, hash.digest());
+            }
+            MessageDigest digest = SandboxRecordings.digest();
+            update(digest, "resource-pack-entries-v1");
+            contents.forEach((name, bytes) -> {
+                update(digest, name);
+                digest.update(bytes);
+            });
+            return digest.digest();
+        } catch (IOException | IllegalArgumentException malformed) {
+            return raw;
         }
     }
 

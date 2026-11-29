@@ -4,12 +4,53 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import static org.junit.jupiter.api.Assertions.*;
 
 class SandboxProfileFingerprintTest {
     @TempDir Path root;
+
+    @Test
+    void repackedResourcesRetainLocalAndPortableKeysButContentsAndDuplicateNamesRemainSignificant() throws Exception {
+        Path pack = root.resolve("resourcepacks/GUI.zip");
+        Files.createDirectories(pack.getParent());
+        SandboxProfile profile = portableTestProfile(root, "pack", "zh_cn", false, 1280);
+        writePack(pack, List.of("alpha", "bravo"), 1, "one");
+        var first = profile.fingerprints();
+        writePack(pack, List.of("bravo", "alpha"), 9, "one");
+        var reordered = profile.fingerprints();
+        assertEquals(first.local(), reordered.local());
+        assertEquals(first.portable(), reordered.portable());
+        assertNotEquals(first.legacyLocal(), reordered.legacyLocal());
+        writePack(pack, List.of("bravo", "alpha"), 9, "two");
+        var changed = profile.fingerprints();
+        assertNotEquals(first.local(), changed.local());
+        assertNotEquals(first.portable(), changed.portable());
+
+        // ZipOutputStream rejects duplicate entries. Patch the two equal-length header names in this fixture.
+        byte[] bytes = Files.readAllBytes(pack);
+        String zip = new String(bytes, StandardCharsets.ISO_8859_1).replace("bravo", "alpha");
+        Files.write(pack, zip.getBytes(StandardCharsets.ISO_8859_1));
+        var duplicate = profile.fingerprints();
+        Files.write(pack, new byte[]{1}, java.nio.file.StandardOpenOption.APPEND);
+        assertNotEquals(duplicate.portable(), profile.fingerprints().portable());
+    }
+
+    private static void writePack(Path pack, List<String> names, int compression, String content) throws Exception {
+        try (ZipOutputStream output = new ZipOutputStream(Files.newOutputStream(pack))) {
+            output.setLevel(compression);
+            for (String name : names) {
+                ZipEntry entry = new ZipEntry(name);
+                entry.setTime(1_700_000_000_000L + compression * 2000L);
+                output.putNextEntry(entry);
+                output.write((name + content).getBytes(StandardCharsets.UTF_8));
+                output.closeEntry();
+            }
+        }
+    }
 
     @Test
     void portableRecordingsFollowContentAndAppearanceAcrossInstallations() throws Exception {
