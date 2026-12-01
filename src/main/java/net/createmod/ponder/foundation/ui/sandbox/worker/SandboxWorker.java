@@ -1,6 +1,7 @@
 package net.createmod.ponder.foundation.ui.sandbox.worker;
 
 import com.google.gson.JsonParser;
+import com.google.gson.JsonObject;
 import java.io.File;
 import java.io.IOException;
 import java.io.PrintWriter;
@@ -40,13 +41,20 @@ import net.minecraftforge.fml.relauncher.ReflectionHelper;
 
 /** Entry point for the isolated Minecraft client. The host never registers these event listeners. */
 public final class SandboxWorker {
-    private enum Phase { MENU, LOGIN, SYNC, RECORD, FINAL_FRAME, DONE }
+    private enum Phase { MENU, LOGIN, SYNC, RECORD, FINAL_FRAME, UNLOAD, DISCONNECT, DONE }
     private static final String WORLD = "ponder-worker";
     private static SandboxWorker active;
     private int pointerX = -1000;
     private int pointerY = -1000;
     private final Minecraft mc = Minecraft.getMinecraft();
+    private final Path root;
+    private final List<Path> tasks;
+    private final int taskIndex;
     private final Path job;
+    private final String worldName;
+    private final int configuredScale;
+    private final JsonObject timing = new JsonObject();
+    private IntegratedServer previousServer;
     private Phase phase = Phase.MENU;
     private BlockGuiDemoDefinition definition;
     private SandboxFrames frames;
@@ -61,12 +69,32 @@ public final class SandboxWorker {
     private Method pressed;
     private Method released;
 
-    private SandboxWorker(Path job) { this.job = job; }
+    private SandboxWorker(Path root, List<Path> tasks, int taskIndex) {
+        this.root = root;
+        this.tasks = tasks;
+        this.taskIndex = taskIndex;
+        this.job = tasks.get(taskIndex);
+        this.worldName = job.equals(root) ? WORLD : WORLD + "-" + taskIndex;
+        this.configuredScale = mc.gameSettings.guiScale;
+        timing.addProperty("workerPid", ProcessHandle.current().pid());
+        timing.addProperty("processStarted", ProcessHandle.current().info().startInstant()
+            .map(java.time.Instant::toEpochMilli).orElseGet(() -> java.lang.management.ManagementFactory.getRuntimeMXBean().getStartTime()));
+        timing.addProperty("taskStarted", System.currentTimeMillis());
+        timing.addProperty("world", worldName);
+    }
 
     public static void start(File jobDir) {
-        SandboxWorker worker = new SandboxWorker(jobDir.toPath().toAbsolutePath().normalize());
-        active = worker;
-        MinecraftForge.EVENT_BUS.register(worker);
+        try {
+            Path root = jobDir.toPath().toRealPath();
+            new SandboxWorker(root, SandboxBatch.read(root), 0).register();
+        } catch (IOException failure) {
+            throw new IllegalStateException("Cannot read sandbox recording jobs", failure);
+        }
+    }
+
+    private void register() {
+        active = this;
+        MinecraftForge.EVENT_BUS.register(this);
     }
 
     public static int mouseX(int hardware) { return active == null ? hardware : active.pointerX; }
@@ -93,6 +121,7 @@ public final class SandboxWorker {
                             if (assertion.isDone()) {
                                 if (assertion.get()) {
                                     Files.createFile(job.resolve("script-started"));
+                                    timing.addProperty("scriptStarted", System.currentTimeMillis());
                                     phase = Phase.RECORD;
                                 }
                                 assertion = null;
@@ -101,6 +130,23 @@ public final class SandboxWorker {
                     }
                 }
                 case RECORD -> advance();
+                case UNLOAD -> {
+                    phase = Phase.DISCONNECT;
+                    previousServer = fixture.server();
+                    mc.world.sendQuittingDisconnectingPacket();
+                    mc.loadWorld(null);
+                    mc.gameSettings.guiScale = configuredScale;
+                    mc.displayGuiScreen(new GuiMainMenu());
+                    elapsed = 0;
+                }
+                case DISCONNECT -> {
+                    if (elapsed > 1200) throw new IOException("Previous sandbox world did not finish shutting down");
+                    if (mc.world == null && mc.player == null && mc.getIntegratedServer() == null && mc.getConnection() == null
+                        && previousServer.isServerStopped() && !previousServer.getServerThread().isAlive()) {
+                        unregister();
+                        new SandboxWorker(root, tasks, taskIndex + 1).register();
+                    }
+                }
                 case FINAL_FRAME, DONE -> { }
             }
         } catch (Exception | LinkageError failure) {
@@ -109,11 +155,11 @@ public final class SandboxWorker {
     }
 
     private void launch() throws IOException {
-        Path isolated = job.toRealPath().resolve("game");
+        Path isolated = root.resolve("game").toRealPath();
         if (!mc.gameDir.toPath().toRealPath().equals(isolated) || mc.world != null || mc.getIntegratedServer() != null)
             throw new IOException("Sandbox requires a fresh client using its job's private game directory");
         Path saves = Files.createDirectories(isolated.resolve("saves"));
-        if (!saves.equals(saves.toRealPath()) || Files.exists(saves.resolve(WORLD), LinkOption.NOFOLLOW_LINKS))
+        if (!saves.equals(saves.toRealPath()) || Files.exists(saves.resolve(worldName), LinkOption.NOFOLLOW_LINKS))
             throw new IOException("Sandbox requires an unused local world directory");
         definition = BlockGuiDemoDefinition.parse(new JsonParser().parse(Files.readString(job.resolve("job.json"))).getAsJsonObject());
         if (definition.sandbox() == null) throw new IllegalArgumentException("Missing sandbox script");
@@ -135,7 +181,8 @@ public final class SandboxWorker {
         phase = Phase.LOGIN;
         WorldSettings settings = new WorldSettings(1L, GameType.SURVIVAL, false, false, WorldType.FLAT)
             .setGeneratorOptions("3;minecraft:bedrock,2*minecraft:dirt,minecraft:grass;1;");
-        mc.launchIntegratedServer(WORLD, WORLD, settings);
+        timing.addProperty("worldStarted", System.currentTimeMillis());
+        mc.launchIntegratedServer(worldName, worldName, settings);
     }
 
     private void prepare() {
@@ -143,7 +190,8 @@ public final class SandboxWorker {
         if (server == null || mc.getConnection() == null || !mc.getConnection().getNetworkManager().isLocalChannel())
             throw new IllegalStateException("Sandbox requires its integrated server and loopback connection");
         BlockPos pos = new BlockPos(mc.player.posX, 12, mc.player.posZ);
-        fixture = new SandboxFixture(server, mc.player.getUniqueID(), job.resolve("game/saves").resolve(WORLD), pos, definition);
+        timing.addProperty("worldReady", System.currentTimeMillis());
+        fixture = new SandboxFixture(server, mc.player.getUniqueID(), root.resolve("game/saves").resolve(worldName), pos, definition);
         preparation = server.callFromMainThread(() -> { fixture.initialize(); return null; });
         phase = Phase.SYNC;
     }
@@ -166,7 +214,10 @@ public final class SandboxWorker {
         actionStart = -1;
         assertion = null;
         activated = false;
-        if (++index == actions.size()) phase = Phase.FINAL_FRAME;
+        if (++index == actions.size()) {
+            phase = Phase.FINAL_FRAME;
+            timing.addProperty("scriptFinished", System.currentTimeMillis());
+        }
     }
 
     private void fitCapture(GuiContainer container) {
@@ -273,9 +324,16 @@ public final class SandboxWorker {
                 return;
             }
             frames.capture(mc, gui, definition.capture(), tick);
+            if (!timing.has("firstFrame")) timing.addProperty("firstFrame", System.currentTimeMillis());
+            if (gui != null && !timing.has("firstVisibleFrame")) timing.addProperty("firstVisibleFrame", System.currentTimeMillis());
             if (phase == Phase.FINAL_FRAME) {
                 frames.finish(tick + 1);
-                stop();
+                timing.addProperty("framesWritten", System.currentTimeMillis());
+                timing.addProperty("pngWriteNanos", frames.pngWriteNanos());
+                Files.writeString(job.resolve("timing.json"), timing.toString());
+                if (!job.equals(root)) Files.createFile(job.resolve("complete"));
+                if (taskIndex + 1 < tasks.size()) phase = Phase.UNLOAD;
+                else stop();
             }
         } catch (Exception | LinkageError failure) {
             fail(failure);
@@ -287,7 +345,9 @@ public final class SandboxWorker {
             Ponder.LOGGER.error("GUI sandbox failed in {} at tick {}, action {}", phase, tick, index, failure);
             StringWriter trace = new StringWriter();
             failure.printStackTrace(new PrintWriter(trace));
-            Files.writeString(job.resolve("error.txt"), phase + " tick=" + tick + " action=" + index + "\n" + trace);
+            String error = worldName + " " + phase + " tick=" + tick + " action=" + index + "\n" + trace;
+            Files.writeString(job.resolve("error.txt"), error);
+            if (!root.equals(job)) Files.writeString(root.resolve("error.txt"), error);
         } catch (IOException error) {
             Ponder.LOGGER.error("Could not save sandbox failure", error);
         } finally {
@@ -295,10 +355,14 @@ public final class SandboxWorker {
         }
     }
 
-    private void stop() {
+    private void unregister() {
         phase = Phase.DONE;
         active = null;
         MinecraftForge.EVENT_BUS.unregister(this);
+    }
+
+    private void stop() {
+        unregister();
         mc.shutdown();
     }
 }

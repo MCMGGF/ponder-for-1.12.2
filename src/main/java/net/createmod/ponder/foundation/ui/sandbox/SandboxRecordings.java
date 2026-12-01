@@ -172,14 +172,15 @@ public final class SandboxRecordings {
         demos.keySet().forEach(id -> status.putIfAbsent(id, "ponder.sandbox.waiting"));
         try {
             SandboxProfile profile = SandboxProfile.capture(mc);
-            resolver.execute(() -> refresh(current, epoch, demos, profile));
+            Set<String> requested = Set.copyOf(viewed.keySet());
+            resolver.execute(() -> refresh(current, epoch, demos, requested, profile));
         } catch (RuntimeException | LinkageError failure) {
             demos.keySet().forEach(id -> status.put(id, "ponder.sandbox.failed"));
             Ponder.LOGGER.warn("Could not inspect the client profile for sandbox GUI recording", failure);
         }
     }
 
-    private void refresh(long version, long epoch, Map<String, JsonObject> demos, SandboxProfile profile) {
+    private void refresh(long version, long epoch, Map<String, JsonObject> demos, Set<String> views, SandboxProfile profile) {
         if (revision != version) return;
         try {
             Path cache = profile.game().resolve("ponder-gui-cache");
@@ -202,8 +203,10 @@ public final class SandboxRecordings {
                 }
                 cacheLease = SandboxCacheMaintenance.open(cache, protectedGenerations);
             }
-            resolveBeforeRecording(version, cache, fingerprints, demos, packages, (id, demo) ->
-                worker.execute(() -> recordMissing(profile, cache, generation(cache, id, environment), id, demo, version)));
+            resolveBeforeRecording(version, cache, fingerprints, demos, packages, (id, demo) -> {
+                if (views.contains(id))
+                    worker.execute(() -> recordMissing(profile, cache, generation(cache, id, environment), id, demo, version));
+            });
         } catch (IOException | RuntimeException failure) {
             if (revision == version) demos.keySet().forEach(id -> status.put(id, "ponder.sandbox.failed"));
             Ponder.LOGGER.warn("Could not prepare the sandbox recording environment", failure);
@@ -236,7 +239,7 @@ public final class SandboxRecordings {
         if (revision == version) misses.forEach(enqueue);
     }
 
-    private static Path generation(Path cache, String id, String environment) {
+    static Path generation(Path cache, String id, String environment) {
         return cache.resolve("recordings").resolve(id).resolve(environment);
     }
 
@@ -403,10 +406,7 @@ public final class SandboxRecordings {
                 }
                 if (ids.isEmpty()) throw new IOException("Scene contains no sandbox GUI recordings: " + scene);
                 Path exports = Files.createDirectories(profile.game().resolve("ponder-recordings").resolve("exports"));
-                String base = (scene.getNamespace() + "-" + scene.getPath()).replaceAll("[^a-zA-Z0-9._-]", "-");
-                if (base.length() > 96) base = base.substring(0, 96);
-                String tag = HexFormat.of().formatHex(digest().digest(scene.toString().getBytes(StandardCharsets.UTF_8)), 0, 6);
-                Path zip = exports.resolve("ponder-" + base + "-" + tag + "-" + keys.portable().substring(0, 12) + ".zip");
+                Path zip = exportPath(exports, scene, keys.portable());
                 RecordingBundle.write(zip, scene.toString(), keys.portable(), profile.appearance(), recordings);
                 return zip;
             } catch (IOException failure) {
@@ -415,19 +415,33 @@ public final class SandboxRecordings {
         }, INSTANCE.resolver);
     }
 
-    private void recordAttempt(SandboxProfile profile, String id, JsonObject demo, long version, Path target,
+    static Path exportPath(Path exports, ResourceLocation scene, String environment) {
+        String base = (scene.getNamespace() + "-" + scene.getPath()).replaceAll("[^a-zA-Z0-9._-]", "-");
+        if (base.length() > 96) base = base.substring(0, 96);
+        String tag = HexFormat.of().formatHex(digest().digest(scene.toString().getBytes(StandardCharsets.UTF_8)), 0, 6);
+        return exports.resolve("ponder-" + base + "-" + tag + "-" + environment.substring(0, 12) + ".zip");
+    }
+
+    public static CompletableFuture<Void> author(RecordingSceneIndex.Catalog catalog, boolean export,
+            java.util.function.Consumer<RecordingAuthoring.Message> progress) {
+        SandboxProfile profile = SandboxProfile.capture(Minecraft.getMinecraft());
+        long epoch = INSTANCE.appearanceEpoch;
+        return CompletableFuture.runAsync(() -> {
+            try {
+                new RecordingAuthoring(profile, catalog, progress, INSTANCE, () -> epoch == INSTANCE.appearanceEpoch).run(export);
+            } catch (IOException failure) {
+                throw new CompletionException(failure);
+            }
+        }, export ? INSTANCE.worker : INSTANCE.resolver);
+    }
+
+    void recordAttempt(SandboxProfile profile, String id, JsonObject demo, long version, Path target,
             Path jobs, int attempt) throws IOException {
         Path job = Files.createTempDirectory(jobs, "record-");
         try {
             Files.writeString(job.resolve("job.json"), demo.toString());
             profile.record(job);
-            // Finish the atomic directory before readers or a second game instance can see it.
-            Path ready = Files.createDirectory(job.resolve("ready"));
-            Files.move(job.resolve("frames"), ready.resolve("frames"));
-            Files.move(job.resolve("frames.json"), ready.resolve("frames.json"));
-            RecordingFrames.read(ready);
-            installGeneration(ready, target);
-            publish(id, target, version);
+            finish(profile, job, target, id, version);
             Ponder.LOGGER.info("Recorded sandbox GUI {} at {}", demo.get("source"), target);
         } catch (IOException failure) {
             Path cache = jobs.getParent();
@@ -445,4 +459,17 @@ public final class SandboxRecordings {
             SandboxProfile.removeJob(jobs, job);
         }
     }
+
+    void finish(SandboxProfile profile, Path job, Path target, String id, long version) throws IOException {
+        Path ready = Files.createDirectory(job.resolve("ready"));
+        Files.move(job.resolve("frames"), ready.resolve("frames"));
+        Files.move(job.resolve("frames.json"), ready.resolve("frames.json"));
+        RecordingFrames.read(ready);
+        Files.createDirectories(target.getParent());
+        installGeneration(ready, target);
+        profile.recordPublished(job, id);
+        publish(id, target, version);
+    }
+
+    long revision() { return revision; }
 }

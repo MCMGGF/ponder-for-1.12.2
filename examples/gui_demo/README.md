@@ -11,7 +11,7 @@
 | Thermal Expansion 5.5.7.1 | [红石炉](optional/thermalexpansion/config/ponder/ponder_demo/sandbox_thermal_furnace.json) | `/ponderui ponder_demo:sandbox_thermal_furnace 0` |
 | Thermal Expansion 5.5.7.1 | [磨粉机](optional/thermalexpansion/config/ponder/ponder_demo/sandbox_thermal_pulverizer.json) | `/ponderui ponder_demo:sandbox_thermal_pulverizer 0` |
 
-可以运行 `gradlew sandboxExampleZips`，将 `build/sandbox-examples` 中所需的 ZIP 解压到实例目录。启动后客户端会安排录制。在世界内执行表中的命令即可打开思索。配置了 `preview` 的场景可先显示机器的只读主界面，录制就绪后自动接续实际演示。Ponder 时间轴可暂停、回退和重播。游戏运行中改动本地场景时执行 `/ponder reload`，改动资源包后按 F3+T。
+可以运行 `gradlew sandboxExampleZips`，将 `build/sandbox-examples` 中所需的 ZIP 解压到实例目录。在世界内执行表中的命令即可打开思索。客户端会预先查找已安装的录制包和本地缓存，打开缺少录制的 GUI 演示时启动沙盒。配置了 `preview` 的场景可先显示机器的只读主界面，录制就绪后自动接续实际演示。Ponder 时间轴可暂停、回退和重播。游戏运行中改动本地场景时执行 `/ponder reload`，改动资源包后按 F3+T。
 
 首次录制会在后台启动游戏客户端，加载整合包的模组并执行配方。录制进程的堆上限默认取主客户端的堆上限，最高 4096 MiB。可通过启动参数 `-Dponder.sandbox.maxHeapMiB=6144` 调整。相同场景和环境会复用实例 `ponder-gui-cache/recordings` 中的录制。启动时，若其他客户端正在使用该缓存，本次会跳过清理。空闲时优先清除较早的旧版本，录制缓存的清理目标为 512 MiB。当前场景所需的录制可以超过该值。
 
@@ -21,13 +21,21 @@
 
 ### 随整合包发布录好的动画
 
-在作者实例安装场景 JSON，用准备发布的语言、GUI 缩放和资源包打开教程，等真实操作能够播放后，在聊天中执行：
+在作者实例安装准备分发的本体 JAR 和场景，选好语言、GUI 缩放及资源包。在单人世界中使用以下命令。
+
+| 命令 | 用途 |
+| --- | --- |
+| `/pondereditor recordings check` | 检查已注册的 GUI 录制场景，包括还没打开过的 Java 场景。显示玩家可用的包、作者导出目录和本地缓存的情况。可在末尾加场景 ID 单独检查。 |
+| `/pondereditor recordings export-all` | 按当前环境批量导出。复用现有有效包或缓存，录制缺少的演示。中断后再次执行即可继续。可在末尾列出要导出的场景 ID。 |
+| `/pondereditor recordings export <场景ID>` | 将一个已有本地录制的场景导出为 ZIP。 |
+
+例如，只打包已有的熔炉录制时可以执行
 
 ```text
 /pondereditor recordings export ponder_legacy:sandbox_furnace
 ```
 
-最后一个参数是场景 ID，可按 Tab 补全。Java 注册的机器教程先打开一次，例如热力顺序合成机的场景 ID 为 `thermalexpansion:te_crafter_gui`。命令在后台打包该场景的所有沙盒演示，完成后在聊天中显示 ZIP 路径。执行导出可独立于可视化编辑器。
+最后一个参数是场景 ID，可按 Tab 补全。热力顺序合成机的场景 ID 为 `thermalexpansion:te_crafter_gui`。命令在后台打包，完成后在聊天中显示结果。检查与导出命令在可视化编辑器关闭时也可使用。
 
 将实例 `ponder-recordings/exports/` 中的相应 ZIP 原样复制到玩家实例的 `ponder-recordings/` 顶层，并照常分发场景 JSON。可同时放入多个场景或多种语言的 ZIP。玩家首次打开匹配的场景时直接播放作者录制的真实界面，暂停、回退和重播共用思索时间轴。
 

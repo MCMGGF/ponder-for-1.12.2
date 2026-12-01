@@ -30,11 +30,14 @@ final class SandboxFrames {
     private int lastSample = -1;
     private boolean sawGui;
     private long bytesWritten;
+    private long pngWriteNanos;
 
     SandboxFrames(Path job) throws IOException {
         this.job = job;
         Files.createDirectory(job.resolve("frames"));
     }
+
+    long pngWriteNanos() { return pngWriteNanos; }
 
     record Bounds(int left, int top, int right, int bottom) {
         static Bounds container(int x, int y, int width, int height, Insets margins) {
@@ -96,7 +99,9 @@ final class SandboxFrames {
         image.setRGB(0, 0, width, height, current, 0, width);
         String name = String.format(Locale.ROOT, "frames/%05d.png", frames.size());
         Path file = job.resolve(name);
+        long before = System.nanoTime();
         if (!ImageIO.write(image, "png", file.toFile())) throw new IOException("PNG encoder unavailable");
+        pngWriteNanos += System.nanoTime() - before;
         bytesWritten += Files.size(file);
         if (bytesWritten > 512L * 1024 * 1024) throw new IOException("Sandbox recording exceeds 512 MiB");
         JsonObject frame = new JsonObject();

@@ -111,6 +111,16 @@ final class RecordingBundle {
         try (var entries = Files.list(staging)) {
             if (entries.findAny().isPresent()) throw new IOException("Recording staging directory is occupied");
         }
+        read(expected, demoId, staging, true);
+    }
+
+    static void verify(Index expected, String demoId) throws IOException {
+        try (var archive = java.nio.file.FileSystems.newFileSystem(expected.zip(), Map.of())) {
+            read(expected, demoId, archive.getPath("/recordings", demoId), false);
+        }
+    }
+
+    private static void read(Index expected, String demoId, Path staging, boolean extract) throws IOException {
         try (ZipFile zip = open(expected.zip())) {
             Index actual = index(expected.zip(), zip);
             if (!expected.equals(actual)) throw new IOException("GUI recording bundle changed during import");
@@ -121,9 +131,9 @@ final class RecordingBundle {
             MessageDigest digest = SandboxRecordings.digest();
             for (var entry : files.entrySet()) {
                 Path output = staging.resolve(entry.getKey());
-                Files.createDirectories(output.getParent());
+                if (extract) Files.createDirectories(output.getParent());
                 try (InputStream input = zip.getInputStream(entry.getValue());
-                     OutputStream out = Files.newOutputStream(output, StandardOpenOption.CREATE_NEW)) {
+                     OutputStream out = extract ? Files.newOutputStream(output, StandardOpenOption.CREATE_NEW) : OutputStream.nullOutputStream()) {
                     copy(input, out, digest, entry.getKey(), entry.getValue().getSize());
                 }
             }

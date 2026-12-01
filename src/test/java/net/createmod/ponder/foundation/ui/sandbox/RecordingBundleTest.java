@@ -35,6 +35,9 @@ class RecordingBundleTest {
         assertEquals(ENVIRONMENT, index.environment());
         assertEquals(appearance, index.appearance());
         assertEquals(Set.of(FIRST, SECOND), index.demoIds());
+        long modified = Files.getLastModifiedTime(zip).toMillis();
+        RecordingBundle.verify(index, FIRST);
+        assertEquals(modified, Files.getLastModifiedTime(zip).toMillis());
         try (ZipFile archive = new ZipFile(zip.toFile())) {
             assertEquals(5, archive.size());
         }
@@ -84,6 +87,7 @@ class RecordingBundleTest {
                 assertThrows(IOException.class, () -> RecordingBundle.readIndex(changed));
             } else {
                 var index = RecordingBundle.readIndex(changed);
+                assertThrows(IOException.class, () -> RecordingBundle.verify(index, FIRST));
                 Path staging = Files.createDirectory(root.resolve("staging"));
                 assertThrows(IOException.class, () -> RecordingBundle.extract(index, FIRST, staging));
             }

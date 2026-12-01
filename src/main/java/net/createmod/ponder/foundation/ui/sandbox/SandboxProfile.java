@@ -3,6 +3,7 @@ package net.createmod.ponder.foundation.ui.sandbox;
 import com.cleanroommc.common.CleanroomVersion;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -13,6 +14,7 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.util.ArrayList;
@@ -27,6 +29,8 @@ import java.util.regex.Pattern;
 import java.util.zip.CRC32;
 import java.util.zip.ZipFile;
 import net.createmod.ponder.foundation.ui.sandbox.worker.SandboxWindowAgent;
+import net.createmod.ponder.foundation.ui.sandbox.worker.SandboxBatch;
+import net.createmod.ponder.Ponder;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.resources.AbstractResourcePack;
 import net.minecraftforge.fml.relauncher.ReflectionHelper;
@@ -334,7 +338,40 @@ record SandboxProfile(Path game, Path assets, List<Pack> packs, String version, 
         }
     }
 
+    @FunctionalInterface
+    interface CompletedJob { void accept(Path job) throws IOException; }
+
+    static boolean reuseAuthorWorker() { return Boolean.getBoolean("ponder.sandbox.authorBatchReuse"); }
+
+    void recordBatch(Path job, List<Path> tasks, CompletedJob completed) throws IOException {
+        SandboxBatch.write(job, tasks);
+        launch(job, tasks, completed);
+    }
+
     void record(Path job) throws IOException {
+        launch(job, List.of(), null);
+    }
+
+    void recordPublished(Path job, String id) {
+        try {
+            JsonObject timing = new JsonParser().parse(Files.readString(job.resolve("timing.json"))).getAsJsonObject();
+            timing.addProperty("published", System.currentTimeMillis());
+            timing.addProperty("demo", id);
+            Path directory = Files.createDirectories(game.resolve("ponder-gui-cache/timings"));
+            Path receipt = directory.resolve(id + ".json");
+            Path temporary = Files.createTempFile(directory, ".timing-", ".tmp");
+            try {
+                Files.writeString(temporary, timing.toString());
+                Files.move(temporary, receipt, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(temporary);
+            }
+        } catch (IOException | RuntimeException error) {
+            Ponder.LOGGER.warn("Could not save sandbox recording timings for {}", id, error);
+        }
+    }
+
+    private void launch(Path job, List<Path> tasks, CompletedJob completed) throws IOException {
         Path isolated = Files.createDirectory(job.resolve("game"));
         for (Path src : inputs()) copyTree(src, isolated.resolve(src.getFileName()));
         for (Pack pack : packs) copyTree(pack.source(), isolated.resolve("resourcepacks").resolve(pack.name()));
@@ -373,14 +410,15 @@ record SandboxProfile(Path game, Path assets, List<Pack> packs, String version, 
             if (!nativeEncoding.newEncoder().canEncode(job + "\n" + String.join("\n", args))) {
                 bootstrap = SandboxWindowAgent.prepareUnicodeLaunch(job, args, foundation, nativeEncoding);
             }
-            runWorker(job, isolated, args, nativeEncoding);
+            runWorker(job, isolated, args, nativeEncoding, tasks, completed);
         } finally {
             if (bootstrap != null) Files.deleteIfExists(bootstrap);
         }
 
     }
 
-    private static void runWorker(Path job, Path isolated, List<String> args, Charset nativeEncoding) throws IOException {
+    private static void runWorker(Path job, Path isolated, List<String> args, Charset nativeEncoding,
+                                  List<Path> tasks, CompletedJob completed) throws IOException {
         Path argfile = job.resolve("launch.args");
         Files.write(argfile, args.stream().map(SandboxProfile::quote).toList(), nativeEncoding);
         String java = System.getProperty("os.name", "").startsWith("Windows") ? "javaw.exe" : "java";
@@ -391,10 +429,10 @@ record SandboxProfile(Path game, Path assets, List<Pack> packs, String version, 
         Process child = builder.start();
         try {
             SandboxCacheMaintenance.trackWorker(job, child);
-            awaitWorker(child, job);
+            awaitWorker(child, job, tasks, completed);
             Path error = job.resolve("error.txt");
             if (Files.exists(error)) throw new IOException(Files.readString(error));
-            if (child.exitValue() != 0 || !Files.isRegularFile(job.resolve("frames.json")))
+            if (child.exitValue() != 0 || tasks.isEmpty() && !Files.isRegularFile(job.resolve("frames.json")))
                 throw new IOException("Sandbox worker exited " + child.exitValue() + " without a complete recording");
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
@@ -416,10 +454,20 @@ record SandboxProfile(Path game, Path assets, List<Pack> packs, String version, 
     }
 
     static void awaitWorker(Process child, Path job) throws IOException, InterruptedException {
+        awaitWorker(child, job, List.of(), null);
+    }
+
+    static void awaitWorker(Process child, Path job, List<Path> tasks, CompletedJob completed)
+        throws IOException, InterruptedException {
         Path reports = job.resolve("game/crash-reports");
         long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(30);
+        int next = 0;
         while (true) {
             boolean exited = child.waitFor(1, TimeUnit.SECONDS);
+            while (next < tasks.size() && Files.isRegularFile(tasks.get(next).resolve("complete"))) {
+                completed.accept(tasks.get(next++));
+                deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(30);
+            }
             if (Files.isDirectory(reports, LinkOption.NOFOLLOW_LINKS)) {
                 try (var files = Files.newDirectoryStream(reports, "crash-*.txt")) {
                     for (Path report : files) {
@@ -428,7 +476,14 @@ record SandboxProfile(Path game, Path assets, List<Pack> packs, String version, 
                     }
                 }
             }
-            if (exited) return;
+            if (exited) {
+                if (next < tasks.size()) {
+                    Path error = job.resolve("error.txt");
+                    throw new IOException(Files.isRegularFile(error) ? Files.readString(error)
+                        : "Sandbox worker exited before finishing job " + tasks.get(next).getFileName());
+                }
+                return;
+            }
             if (System.nanoTime() - deadline >= 0) throw new IOException("Sandbox worker exceeded 30 minutes");
         }
     }

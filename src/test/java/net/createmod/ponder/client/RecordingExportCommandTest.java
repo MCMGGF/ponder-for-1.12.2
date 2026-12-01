@@ -36,7 +36,8 @@ class RecordingExportCommandTest {
             assertTrue(RecordingSceneIndex.definitions(schematic, null).isEmpty());
             assertEquals(List.of(sceneId.toString()), command.getTabCompletions(null, null,
                 new String[] { "recordings", "export", "example:machine_" }, null));
-            assertEquals(List.of("export"), command.getTabCompletions(null, null, new String[]{"recordings", "ex"}, null));
+            assertEquals(List.of("export", "export-all"), command.getTabCompletions(null, null, new String[]{"recordings", "ex"}, null));
+            assertEquals(List.of("check"), command.getTabCompletions(null, null, new String[]{"recordings", "ch"}, null));
             assertThrows(CommandException.class, () -> command.execute(null, null, new String[]{"recordings", "export", "invalid!"}));
         } finally {
             SandboxRecordings.requestRefresh();
