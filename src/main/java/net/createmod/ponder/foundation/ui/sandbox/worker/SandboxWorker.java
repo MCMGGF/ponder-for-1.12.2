@@ -44,6 +44,7 @@ public final class SandboxWorker {
     private enum Phase { MENU, LOGIN, SYNC, RECORD, FINAL_FRAME, UNLOAD, DISCONNECT, DONE }
     private static final String WORLD = "ponder-worker";
     private static SandboxWorker active;
+    private static long firstMenuReady;
     private int pointerX = -1000;
     private int pointerY = -1000;
     private final Minecraft mc = Minecraft.getMinecraft();
@@ -76,6 +77,11 @@ public final class SandboxWorker {
         this.job = tasks.get(taskIndex);
         this.worldName = job.equals(root) ? WORLD : WORLD + "-" + taskIndex;
         this.configuredScale = mc.gameSettings.guiScale;
+        timing.addProperty("batchIndex", taskIndex);
+        for (String field : List.of("copyStarted", "copyFinished")) {
+            Long timestamp = Long.getLong("ponder.sandbox." + field);
+            if (timestamp != null) timing.addProperty(field, timestamp);
+        }
         timing.addProperty("workerPid", ProcessHandle.current().pid());
         timing.addProperty("processStarted", ProcessHandle.current().info().startInstant()
             .map(java.time.Instant::toEpochMilli).orElseGet(() -> java.lang.management.ManagementFactory.getRuntimeMXBean().getStartTime()));
@@ -155,6 +161,8 @@ public final class SandboxWorker {
     }
 
     private void launch() throws IOException {
+        if (firstMenuReady == 0) firstMenuReady = System.currentTimeMillis();
+        timing.addProperty("clientReady", firstMenuReady);
         Path isolated = root.resolve("game").toRealPath();
         if (!mc.gameDir.toPath().toRealPath().equals(isolated) || mc.world != null || mc.getIntegratedServer() != null)
             throw new IOException("Sandbox requires a fresh client using its job's private game directory");
@@ -325,7 +333,8 @@ public final class SandboxWorker {
             }
             frames.capture(mc, gui, definition.capture(), tick);
             if (!timing.has("firstFrame")) timing.addProperty("firstFrame", System.currentTimeMillis());
-            if (gui != null && !timing.has("firstVisibleFrame")) timing.addProperty("firstVisibleFrame", System.currentTimeMillis());
+            if (frames.hasVisibleFrame() && !timing.has("firstVisibleFrame"))
+                timing.addProperty("firstVisibleFrame", System.currentTimeMillis());
             if (phase == Phase.FINAL_FRAME) {
                 frames.finish(tick + 1);
                 timing.addProperty("framesWritten", System.currentTimeMillis());
@@ -345,7 +354,9 @@ public final class SandboxWorker {
             Ponder.LOGGER.error("GUI sandbox failed in {} at tick {}, action {}", phase, tick, index, failure);
             StringWriter trace = new StringWriter();
             failure.printStackTrace(new PrintWriter(trace));
-            String error = worldName + " " + phase + " tick=" + tick + " action=" + index + "\n" + trace;
+            timing.addProperty("failed", System.currentTimeMillis());
+            if (frames != null) timing.addProperty("pngWriteNanos", frames.pngWriteNanos());
+            String error = worldName + " " + phase + " tick=" + tick + " action=" + index + "\n" + timing + "\n" + trace;
             Files.writeString(job.resolve("error.txt"), error);
             if (!root.equals(job)) Files.writeString(root.resolve("error.txt"), error);
         } catch (IOException error) {

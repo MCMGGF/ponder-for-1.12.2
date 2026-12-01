@@ -38,6 +38,7 @@ final class SandboxFrames {
     }
 
     long pngWriteNanos() { return pngWriteNanos; }
+    boolean hasVisibleFrame() { return sawGui; }
 
     record Bounds(int left, int top, int right, int bottom) {
         static Bounds container(int x, int y, int width, int height, Insets margins) {

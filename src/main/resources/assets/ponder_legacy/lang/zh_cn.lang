@@ -237,6 +237,7 @@ ponder.recordings.started=正在检查 %s 个沙盒 GUI 场景。
 ponder.recordings.installed=%s 已安装。共 %s 段录像，已安装 %s，已导出 %s，本地缓存 %s。
 ponder.recordings.distributable=%s 可分发。共 %s 段录像，已安装 %s，已导出 %s，本地缓存 %s。
 ponder.recordings.local=%s 仅本地就绪。共 %s 段录像，已安装 %s，已导出 %s，本地缓存 %s。
+ponder.recordings.reusable=%s 可复用其他包中的录像。共 %s 段录像，已安装 %s，已导出 %s，本地缓存 %s。
 ponder.recordings.missing=%s 缺少录像。共 %s 段录像，已安装 %s，已导出 %s，本地缓存 %s。
 ponder.recordings.reason.language=%s 的录像包 %s 与当前语言不同。
 ponder.recordings.reason.guiScale=%s 的录像包 %s 与当前 GUI 缩放不同。

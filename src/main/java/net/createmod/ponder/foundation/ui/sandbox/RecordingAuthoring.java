@@ -90,10 +90,13 @@ public final class RecordingAuthoring {
                     if (hasPackage(id, exports)) exportedCount++;
                     if (local.containsKey(id)) cacheCount++;
                 }
-                String status = installedCount == ids.size() ? "installed" : exportedCount == ids.size() ? "distributable"
-                        : cacheCount == ids.size() ? "local" : "missing";
+                var exact = complete.getOrDefault(scene.toString(), List.of());
+                boolean packaged = exact.stream().anyMatch(p -> p.zip().getParent().equals(installed));
+                boolean distributable = exact.stream().anyMatch(p -> p.zip().getParent().equals(exports));
+                String status = packaged ? "installed" : distributable ? "distributable" : cacheCount == ids.size() ? "local"
+                        : ids.stream().allMatch(id -> local.containsKey(id) || packages.containsKey(id)) ? "reusable" : "missing";
                 report(status, scene, ids.size(), installedCount, exportedCount, cacheCount);
-                if (installedCount == ids.size() || exportedCount == ids.size()) finished.add(scene);
+                if (packaged || distributable) finished.add(scene);
             });
         }
         report(export ? "export_summary" : "check_summary", scenes.size(), finished.size(), failures);
@@ -229,8 +232,8 @@ public final class RecordingAuthoring {
     private void recordBatch(Set<String> required) throws IOException {
         Path jobs = Files.createDirectories(cache.resolve("jobs"));
         Path batch = Files.createTempDirectory(jobs, "record-");
+        Map<Path, String> tasks = new LinkedHashMap<>();
         try {
-            Map<Path, String> tasks = new LinkedHashMap<>();
             for (String id : required) {
                 Path job = Files.createDirectory(batch.resolve(Integer.toString(tasks.size())));
                 Files.writeString(job.resolve("job.json"), demos.get(id).toString());
@@ -243,6 +246,22 @@ public final class RecordingAuthoring {
                 local.put(id, target(id));
                 writeReady();
             });
+        } catch (IOException | RuntimeException failure) {
+            for (var entry : tasks.entrySet()) {
+                String id = entry.getValue();
+                if (local.containsKey(id)) continue;
+                Path log = failure instanceof SandboxProfile.WorkerCrash crash ? crash.report : entry.getKey().resolve("error.txt");
+                if (!Files.isRegularFile(log)) log = batch.resolve("error.txt");
+                if (!Files.isRegularFile(log)) log = batch.resolve("worker.log");
+                try {
+                    if (Files.isRegularFile(log))
+                        Files.copy(log, cache.resolve("last-batch-error-" + id + ".log"), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException copyFailure) {
+                    failure.addSuppressed(copyFailure);
+                }
+                break;
+            }
+            throw failure;
         } finally {
             SandboxProfile.removeJob(jobs, batch);
         }

@@ -372,9 +372,11 @@ record SandboxProfile(Path game, Path assets, List<Pack> packs, String version, 
     }
 
     private void launch(Path job, List<Path> tasks, CompletedJob completed) throws IOException {
+        long copyStarted = System.currentTimeMillis();
         Path isolated = Files.createDirectory(job.resolve("game"));
         for (Path src : inputs()) copyTree(src, isolated.resolve(src.getFileName()));
         for (Pack pack : packs) copyTree(pack.source(), isolated.resolve("resourcepacks").resolve(pack.name()));
+        long copyFinished = System.currentTimeMillis();
         List<String> options = new ArrayList<>();
         // Preserve resource ordering and client text settings without carrying over lastServer or credentials.
         var packNames = new com.google.gson.JsonArray();
@@ -395,6 +397,7 @@ record SandboxProfile(Path game, Path assets, List<Pack> packs, String version, 
         long heap = Math.clamp(Runtime.getRuntime().maxMemory() / (1024 * 1024), 768, 4096);
         heap = Math.max(768, Long.getLong("ponder.sandbox.maxHeapMiB", heap));
         args.addAll(List.of("-Xms128m", "-Xmx" + heap + "m",
+            "-Dponder.sandbox.copyStarted=" + copyStarted, "-Dponder.sandbox.copyFinished=" + copyFinished,
             "--enable-native-access=ALL-UNNAMED", "--sun-misc-unsafe-memory-access=allow", "-Dfile.encoding=UTF-8",
             "-Djava.library.path=" + absolutePaths(System.getProperty("java.library.path", "")),
             "-D" + SandboxRecordings.JOB + "=..", "-Dponder.sandbox.parent=" + ProcessHandle.current().pid(),

@@ -33,6 +33,16 @@ class RecordingExportCommandTest {
             }, "example", schematic, new ResourceLocation("minecraft", "stone"));
             PonderSceneRegistry.compileScene(new PonderLocalization(), entry);
             assertEquals(List.of(demo, second), RecordingSceneIndex.definitions(sceneId, null));
+            var third = new JsonObject();
+            third.addProperty("source", "other_registration");
+            var shared = new PonderStoryBoardEntry((scene, util) -> {
+                scene.title("machine_actions", "Machine actions");
+                for (var recording : List.of(second, third))
+                    scene.getScene().createOverlayEvent(10).guiSnapshot(sceneId)
+                        .setGuiSnapshotProvider(SandboxRecordings.onView(recording, 0));
+            }, "example", schematic, new ResourceLocation("minecraft", "dirt"));
+            PonderSceneRegistry.compileScene(new PonderLocalization(), shared);
+            assertEquals(List.of(demo, second, third), RecordingSceneIndex.definitions(sceneId, null));
             assertTrue(RecordingSceneIndex.definitions(schematic, null).isEmpty());
             assertEquals(List.of(sceneId.toString()), command.getTabCompletions(null, null,
                 new String[] { "recordings", "export", "example:machine_" }, null));

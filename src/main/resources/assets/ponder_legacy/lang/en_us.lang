@@ -237,6 +237,7 @@ ponder.recordings.started=Checking %s sandbox GUI scenes.
 ponder.recordings.installed=%s is installed. Recordings %s, installed %s, exported %s, locally cached %s.
 ponder.recordings.distributable=%s is ready to distribute. Recordings %s, installed %s, exported %s, locally cached %s.
 ponder.recordings.local=%s is ready locally only. Recordings %s, installed %s, exported %s, locally cached %s.
+ponder.recordings.reusable=%s can reuse recordings from other packages. Recordings %s, installed %s, exported %s, locally cached %s.
 ponder.recordings.missing=%s has missing recordings. Recordings %s, installed %s, exported %s, locally cached %s.
 ponder.recordings.reason.language=%s package %s uses another language.
 ponder.recordings.reason.guiScale=%s package %s uses another GUI scale.

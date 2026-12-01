@@ -54,7 +54,7 @@ class RecordingAuthoringTest {
         Path installed = game.resolve("ponder-recordings/another.zip");
         RecordingBundle.write(installed, "other:shared", keys.portable(), profile.appearance(), Map.of(id, prepare()));
         run(false);
-        assertTrue(has("installed"));
+        assertTrue(has("reusable"));
         assertFalse(Files.exists(game.resolve("ponder-gui-cache")));
         run(true);
         assertTrue(has("exported"));
