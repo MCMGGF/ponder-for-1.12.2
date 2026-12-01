@@ -341,7 +341,9 @@ record SandboxProfile(Path game, Path assets, List<Pack> packs, String version, 
     @FunctionalInterface
     interface CompletedJob { void accept(Path job) throws IOException; }
 
-    static boolean reuseAuthorWorker() { return Boolean.getBoolean("ponder.sandbox.authorBatchReuse"); }
+    static boolean reuseAuthorWorker() {
+        return Boolean.parseBoolean(System.getProperty("ponder.sandbox.authorBatchReuse", "true"));
+    }
 
     void recordBatch(Path job, List<Path> tasks, CompletedJob completed) throws IOException {
         SandboxBatch.write(job, tasks);
