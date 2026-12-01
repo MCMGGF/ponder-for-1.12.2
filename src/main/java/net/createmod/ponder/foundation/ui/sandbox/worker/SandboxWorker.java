@@ -60,7 +60,7 @@ public final class SandboxWorker {
     private BlockGuiDemoDefinition definition;
     private SandboxFrames frames;
     private SandboxFixture fixture;
-    private Future<?> preparation;
+    private Future<Thread> preparation;
     private Future<Boolean> assertion;
     private int elapsed;
     private int tick = -1;
@@ -148,7 +148,7 @@ public final class SandboxWorker {
                 case DISCONNECT -> {
                     if (elapsed > 1200) throw new IOException("Previous sandbox world did not finish shutting down");
                     if (mc.world == null && mc.player == null && mc.getIntegratedServer() == null && mc.getConnection() == null
-                        && previousServer.isServerStopped() && !previousServer.getServerThread().isAlive()) {
+                        && previousServer.isServerStopped() && !preparation.get().isAlive()) {
                         unregister();
                         new SandboxWorker(root, tasks, taskIndex + 1).register();
                     }
@@ -200,7 +200,10 @@ public final class SandboxWorker {
         BlockPos pos = new BlockPos(mc.player.posX, 12, mc.player.posZ);
         timing.addProperty("worldReady", System.currentTimeMillis());
         fixture = new SandboxFixture(server, mc.player.getUniqueID(), root.resolve("game/saves").resolve(worldName), pos, definition);
-        preparation = server.callFromMainThread(() -> { fixture.initialize(); return null; });
+        preparation = server.callFromMainThread(() -> {
+            fixture.initialize();
+            return Thread.currentThread();
+        });
         phase = Phase.SYNC;
     }
 
